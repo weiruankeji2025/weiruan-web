@@ -2,7 +2,7 @@
 // @name         智能网页分析助手
 // @name:en      Smart Webpage Analyzer
 // @namespace    http://tampermonkey.net/
-// @version      1.0.0
+// @version      1.1.0
 // @description  使用AI分析网页内容，提供摘要和相关推荐
 // @description:en  Analyze webpage content with AI, provide summary and recommendations
 // @author       WebAnalyzer
@@ -19,6 +19,7 @@
 // @connect      api.anthropic.com
 // @connect      api.siliconflow.cn
 // @connect      api.ohmygpt.com
+// @connect      api.deepseek.com
 // @connect      *
 // @run-at       document-end
 // ==/UserScript==
@@ -26,9 +27,9 @@
 ;(() => {
   // 配置项
   const CONFIG = {
-    API_PROVIDER: window.GM_getValue("api_provider", "openai"), // openai, gemini, qwen, zhipu, claude, siliconflow, ohmygpt
+    API_PROVIDER: window.GM_getValue("api_provider", "openai"), // openai, gemini, claude, qwen, zhipu, deepseek, siliconflow, ohmygpt
     API_KEY: window.GM_getValue("api_key", ""),
-    MODEL: window.GM_getValue("api_model", "gpt-4o-mini"),
+    MODEL: window.GM_getValue("api_model", "gpt-5.4-mini"),
     MAX_RETRIES: 3,
     RETRY_DELAY: 5000,
     REQUEST_COOLDOWN: 15000,
@@ -36,80 +37,84 @@
   }
 
   // API提供商的详细配置
+  // models 为离线兜底清单（2026-12 核对）；打开设置时会优先运行时拉取
+  // modelsEndpoint 的动态列表（OhMyGPT 无需 Key，其余用已填的 Key），
+  // 拉取失败才回退到这里的清单，避免模型下线后整表失效。
   const API_PROVIDERS = {
     openai: {
       name: "OpenAI",
       endpoint: "https://api.openai.com/v1/chat/completions",
-      models: ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-3.5-turbo"],
-      defaultModel: "gpt-4o-mini",
+      modelsEndpoint: "https://api.openai.com/v1/models",
+      models: ["gpt-5.4-mini", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-5.5", "gpt-4.1-mini"],
+      defaultModel: "gpt-5.4-mini",
       authHeader: (key) => ({ Authorization: `Bearer ${key}` }),
       requestFormat: "openai",
       helpUrl: "https://platform.openai.com/api-keys",
     },
     gemini: {
       name: "Google Gemini",
-      endpoint: "https://generativelanguage.googleapis.com/v1beta/models",
-      models: [
-        "gemini-2.0-flash-exp",
-        "gemini-2.0-flash-thinking-exp-1219",
-        "gemini-exp-1206",
-        "gemini-1.5-flash-8b",
-        "gemini-1.5-flash",
-        "gemini-1.5-pro",
-      ],
-      defaultModel: "gemini-2.0-flash-exp",
+      // 必须带 {model}:generateContent，只写到 /models 会打到列表接口、拿不到生成结果
+      endpoint: "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+      modelsEndpoint: "https://generativelanguage.googleapis.com/v1beta/models",
+      models: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite", "gemini-4-hydrogen"],
+      defaultModel: "gemini-3.5-flash-lite",
       authHeader: (key) => ({}),
       requestFormat: "gemini",
-      helpUrl: "https://makersuite.google.com/app/apikey",
+      helpUrl: "https://aistudio.google.com/app/apikey",
     },
     claude: {
       name: "Claude (Anthropic)",
       endpoint: "https://api.anthropic.com/v1/messages",
-      models: [
-        "claude-3-5-sonnet-20241022",
-        "claude-3-5-haiku-20241022",
-        "claude-3-opus-20240229",
-        "claude-3-sonnet-20240229",
-        "claude-3-haiku-20240307",
-      ],
-      defaultModel: "claude-3-5-sonnet-20241022",
+      modelsEndpoint: "https://api.anthropic.com/v1/models",
+      models: ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5", "claude-fable-5-2"],
+      defaultModel: "claude-sonnet-5-5",
       authHeader: (key) => ({ "x-api-key": key.trim() }),
       requestFormat: "claude",
       helpUrl: "https://console.anthropic.com/settings/keys",
     },
     qwen: {
-      name: "通义千问 (阿里云)",
-      endpoint: "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation",
-      models: ["qwen-turbo", "qwen-plus", "qwen-max"],
-      defaultModel: "qwen-turbo",
+      name: "通义千问 (阿里云百炼)",
+      // 改走百炼 OpenAI 兼容接口，与其余 OpenAI 格式提供商共用请求/解析
+      endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+      modelsEndpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/models",
+      models: ["qwen3.7-plus", "qwen3.8-flash", "qwen3.8-max", "qwen4-max"],
+      defaultModel: "qwen3.7-plus",
       authHeader: (key) => ({ Authorization: `Bearer ${key}` }),
-      requestFormat: "qwen",
+      requestFormat: "openai",
       helpUrl: "https://dashscope.console.aliyun.com/apiKey",
     },
     zhipu: {
       name: "智谱AI (GLM)",
       endpoint: "https://open.bigmodel.cn/api/paas/v4/chat/completions",
-      models: ["glm-4-plus", "glm-4-0520", "glm-4-air", "glm-4-flash"],
-      defaultModel: "glm-4-flash",
+      // 智谱无公开稳定的 /models 列表接口，只用兜底清单
+      models: ["glm-4.7-flash", "glm-5.3-flash", "glm-5.4", "glm-5.3", "glm-4.7"],
+      defaultModel: "glm-4.7-flash",
       authHeader: (key) => ({ Authorization: `Bearer ${key}` }),
       requestFormat: "openai",
       helpUrl: "https://open.bigmodel.cn/usercenter/apikeys",
     },
+    deepseek: {
+      name: "DeepSeek",
+      endpoint: "https://api.deepseek.com/chat/completions",
+      modelsEndpoint: "https://api.deepseek.com/models",
+      models: ["deepseek-flash", "deepseek-v4-pro"],
+      defaultModel: "deepseek-flash",
+      authHeader: (key) => ({ Authorization: `Bearer ${key}` }),
+      requestFormat: "openai",
+      helpUrl: "https://platform.deepseek.com/api_keys",
+    },
     siliconflow: {
       name: "SiliconFlow (硅基流动)",
       endpoint: "https://api.siliconflow.cn/v1/chat/completions",
+      modelsEndpoint: "https://api.siliconflow.cn/v1/models?type=text&sub_type=chat",
       models: [
-        "deepseek-ai/DeepSeek-V3",
-        "Qwen/Qwen2.5-7B-Instruct",
-        "Qwen/Qwen2.5-72B-Instruct",
-        "01-ai/Yi-Lightning",
-        "Pro/01-ai/Yi-Lightning",
-        "THUDM/glm-4-9b-chat",
-        "meta-llama/Meta-Llama-3.1-8B-Instruct",
-        "meta-llama/Meta-Llama-3.1-70B-Instruct",
-        "meta-llama/Meta-Llama-3.1-405B-Instruct",
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "deepseek-ai/DeepSeek-V4-Pro",
+        "deepseek-ai/DeepSeek-V3.2",
+        "Qwen/Qwen3.6-35B-A3B",
+        "Qwen/Qwen3-8B",
       ],
-      defaultModel: "deepseek-ai/DeepSeek-V3",
+      defaultModel: "deepseek-ai/DeepSeek-V4.1-Flash",
       authHeader: (key) => ({ Authorization: `Bearer ${key}` }),
       requestFormat: "openai",
       helpUrl: "https://cloud.siliconflow.cn/account/ak",
@@ -117,22 +122,57 @@
     ohmygpt: {
       name: "OhMyGPT",
       endpoint: "https://api.ohmygpt.com/v1/chat/completions",
+      // 模型 ID 必须带 creator 前缀且每周增删，/v1/models 无需 Key，运行时动态拉取优先
+      modelsEndpoint: "https://api.ohmygpt.com/v1/models",
       models: [
-        "gpt-4o",
-        "gpt-4o-mini",
-        "gpt-4-turbo",
-        "gpt-3.5-turbo",
-        "claude-3-5-sonnet-20241022",
-        "claude-3-opus-20240229",
-        "gemini-2.0-flash-exp",
-        "gemini-1.5-pro",
+        "anthropic/claude-sonnet-5-5",
+        "anthropic/claude-haiku-5-5",
+        "openai/gpt-5.5",
+        "openai/gpt-5.4-nano",
+        "zhipu/glm-5.3-flash",
+        "zhipu/glm-5.3",
       ],
-      defaultModel: "gpt-4o-mini",
+      defaultModel: "anthropic/claude-sonnet-5-5",
       authHeader: (key) => ({ Authorization: `Bearer ${key}` }),
       requestFormat: "openai",
       helpUrl: "https://www.ohmygpt.com/",
     },
   }
+
+  // 已下线/已改名的旧模型 ID：老用户存量配置命中时自动迁移到该提供商默认模型，
+  // 否则升级后仍会拿着死模型报错。动态列表里选的新模型不在此表，不受影响。
+  const LEGACY_MODELS = new Set([
+    "gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-3.5-turbo",
+    "gemini-2.0-flash-exp", "gemini-2.0-flash-thinking-exp-1219", "gemini-exp-1206",
+    "gemini-1.5-flash-8b", "gemini-1.5-flash", "gemini-1.5-pro",
+    "gemini-2.5-pro", "gemini-2.5-flash",
+    "claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022",
+    "claude-3-opus-20240229", "claude-3-sonnet-20240229", "claude-3-haiku-20240307",
+    "qwen-turbo", "qwen-plus", "qwen-max",
+    "glm-4-plus", "glm-4-0520", "glm-4-air", "glm-4-flash",
+    "deepseek-chat", "deepseek-reasoner", "deepseek-v4-flash",
+    "deepseek-ai/DeepSeek-V3", "Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-72B-Instruct",
+    "01-ai/Yi-Lightning", "Pro/01-ai/Yi-Lightning", "THUDM/glm-4-9b-chat",
+    "meta-llama/Meta-Llama-3.1-8B-Instruct", "meta-llama/Meta-Llama-3.1-70B-Instruct",
+    "meta-llama/Meta-Llama-3.1-405B-Instruct",
+  ])
+
+  function migrateLegacyConfig() {
+    if (!API_PROVIDERS[CONFIG.API_PROVIDER]) {
+      CONFIG.API_PROVIDER = "openai"
+      CONFIG.MODEL = API_PROVIDERS.openai.defaultModel
+      window.GM_setValue("api_provider", CONFIG.API_PROVIDER)
+      window.GM_setValue("api_model", CONFIG.MODEL)
+      return
+    }
+    const prefixedProvider = CONFIG.API_PROVIDER === "ohmygpt" || CONFIG.API_PROVIDER === "siliconflow"
+    const modelShapeMismatch = prefixedProvider !== String(CONFIG.MODEL).includes("/")
+    if (LEGACY_MODELS.has(CONFIG.MODEL) || modelShapeMismatch) {
+      CONFIG.MODEL = API_PROVIDERS[CONFIG.API_PROVIDER].defaultModel
+      window.GM_setValue("api_model", CONFIG.MODEL)
+    }
+  }
+  migrateLegacyConfig()
 
   // 全局状态
   let isAnalyzing = false
@@ -211,7 +251,6 @@
           parts: [{ text: msg.content }],
         })),
         generationConfig: {
-          temperature: 0.7,
           maxOutputTokens: 2000,
         },
       }
@@ -223,7 +262,6 @@
       return {
         model: model,
         max_tokens: 2000,
-        temperature: 0.7,
         system: systemMessage ? systemMessage.content : undefined,
         messages: userMessages.map((msg) => ({
           role: msg.role === "assistant" ? "assistant" : "user",
@@ -231,7 +269,7 @@
         })),
       }
     } else if (providerConfig.requestFormat === "qwen") {
-      // 通义千问格式
+      // 通义千问原生格式（现已改走 OpenAI 兼容接口，此分支保留兼容旧配置）
       return {
         model: model,
         input: {
@@ -243,13 +281,18 @@
         },
       }
     } else {
-      // OpenAI格式（也适用于智谱AI）
-      return {
+      // OpenAI格式（智谱/DeepSeek/SiliconFlow/OhMyGPT/百炼兼容接口共用）
+      const body = {
         model: model,
         messages: messages,
-        temperature: 0.7,
-        max_tokens: 2000,
       }
+      // OpenAI 新一代模型已拒收 max_tokens，须用 max_completion_tokens
+      if (provider === "openai") {
+        body.max_completion_tokens = 2000
+      } else {
+        body.max_tokens = 2000
+      }
+      return body
     }
   }
 
@@ -300,12 +343,89 @@
     }
   }
 
-  function getAPIEndpoint(provider, model) {
-    const providerConfig = API_PROVIDERS[provider]
+  // [testable:start] 纯函数：endpoint 拼接与动态模型列表解析，单测直接抽取本段
+  function buildProviderEndpoint(provider, providerConfig, model, apiKey) {
     if (provider === "gemini") {
-      return providerConfig.endpoint.replace("{model}", model) + `?key=${CONFIG.API_KEY}`
+      // 动态列表返回的 name 带 models/ 前缀，拼 URL 前先剥掉
+      const bareModel = String(model).replace(/^models\//, "")
+      const base = providerConfig.endpoint.replace("{model}", encodeURIComponent(bareModel))
+      return `${base}?key=${encodeURIComponent(String(apiKey || "").trim())}`
     }
     return providerConfig.endpoint
+  }
+
+  function parseRemoteModelList(provider, data, preferredModels) {
+    let ids = []
+    if (provider === "gemini") {
+      ids = (data?.models || [])
+        .filter((m) => (m.supportedGenerationMethods || []).includes("generateContent"))
+        .map((m) => String(m.name || "").replace(/^models\//, ""))
+    } else {
+      ids = (data?.data || [])
+        .filter((m) => {
+          if (!m || typeof m.id !== "string") return false
+          if (m.available === false) return false
+          // OhMyGPT 每条带 protocols，只留能走 chat/completions 的
+          if (Array.isArray(m.protocols) && m.protocols.length > 0) {
+            return m.protocols.some((pr) => pr && pr.path === "/v1/chat/completions")
+          }
+          return true
+        })
+        .map((m) => m.id)
+      if (provider === "openai") {
+        // /v1/models 混有 embedding/语音/生图等，只留文本对话模型
+        ids = ids.filter(
+          (id) => /^(gpt-|o\d|chat-latest)/.test(id) && !/(image|audio|realtime|transcribe|tts|search|codex)/.test(id),
+        )
+      } else if (provider === "qwen") {
+        ids = ids.filter((id) => /^qwen/.test(id))
+      }
+    }
+    const unique = [...new Set(ids.filter(Boolean))]
+    const preferred = (preferredModels || []).filter((id) => unique.includes(id))
+    const rest = unique.filter((id) => !preferred.includes(id)).sort()
+    return [...preferred, ...rest]
+  }
+  // [testable:end]
+
+  function getAPIEndpoint(provider, model) {
+    return buildProviderEndpoint(provider, API_PROVIDERS[provider], model, CONFIG.API_KEY)
+  }
+
+  // 运行时拉取模型列表；成功返回 ID 数组，失败/无接口返回 null（调用方回退兜底清单）
+  function fetchRemoteModels(provider, apiKey) {
+    const providerConfig = API_PROVIDERS[provider]
+    if (!providerConfig.modelsEndpoint) return Promise.resolve(null)
+    const key = String(apiKey || "").trim()
+    // OhMyGPT 的 /v1/models 无需 Key；其余没填 Key 就不发请求
+    if (!key && provider !== "ohmygpt") return Promise.resolve(null)
+    let url = providerConfig.modelsEndpoint
+    const headers = {}
+    if (provider === "gemini") {
+      url += `?key=${encodeURIComponent(key)}`
+    } else if (key) {
+      Object.assign(headers, providerConfig.authHeader(key))
+    }
+    if (provider === "claude") headers["anthropic-version"] = "2023-06-01"
+    return new Promise((resolve) => {
+      window.GM_xmlhttpRequest({
+        method: "GET",
+        url,
+        headers,
+        timeout: 15000,
+        onload: (response) => {
+          try {
+            if (response.status < 200 || response.status >= 300) return resolve(null)
+            const ids = parseRemoteModelList(provider, JSON.parse(response.responseText), providerConfig.models)
+            resolve(ids.length > 0 ? ids : null)
+          } catch (e) {
+            resolve(null)
+          }
+        },
+        onerror: () => resolve(null),
+        ontimeout: () => resolve(null),
+      })
+    })
   }
 
   async function callAPIWithRetry(messages, retryCount = 0) {
@@ -1222,10 +1342,57 @@
         `
   }
 
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    })[ch])
+  }
+
+  function modelOptionsHtml(models, selectedModel) {
+    return models
+      .map((model) => `<option value="${escapeHtml(model)}" ${selectedModel === model ? "selected" : ""}>${escapeHtml(model)}</option>`)
+      .join("")
+  }
+
+  // 打开设置/切换提供商时拉动态模型列表；失败静默保留兜底清单
+  async function refreshModelOptions() {
+    const providerSelect = document.getElementById("api-provider-select")
+    const modelSelect = document.getElementById("api-model-select")
+    const statusEl = document.getElementById("api-model-status")
+    if (!providerSelect || !modelSelect) return
+    const provider = providerSelect.value
+    const providerConfig = API_PROVIDERS[provider]
+    if (!providerConfig.modelsEndpoint) {
+      if (statusEl) statusEl.textContent = "该提供商使用内置模型清单"
+      return
+    }
+    const apiKey = document.getElementById("api-key-input")?.value || ""
+    if (!apiKey.trim() && provider !== "ohmygpt") {
+      if (statusEl) statusEl.textContent = "填入 API Key 后点「刷新模型列表」可拉取最新模型"
+      return
+    }
+    if (statusEl) statusEl.textContent = "正在拉取最新模型列表…"
+    const ids = await fetchRemoteModels(provider, apiKey)
+    // 等待期间用户已切走提供商则丢弃结果，避免串表
+    if (providerSelect.value !== provider) return
+    if (!ids) {
+      if (statusEl) statusEl.textContent = "模型列表拉取失败，已保留内置清单"
+      return
+    }
+    const keep = ids.includes(modelSelect.value) ? modelSelect.value : providerConfig.defaultModel
+    modelSelect.innerHTML = modelOptionsHtml(ids, ids.includes(keep) ? keep : ids[0])
+    if (statusEl) statusEl.textContent = `已拉取 ${ids.length} 个可用模型`
+  }
+
   function showSettings() {
     const modal = document.getElementById("settings-modal")
     if (modal) {
       modal.style.display = "flex"
+      refreshModelOptions()
       return
     }
 
@@ -1241,9 +1408,7 @@
       .join("")
 
     const currentProvider = API_PROVIDERS[CONFIG.API_PROVIDER]
-    const modelOptions = currentProvider.models
-      .map((model) => `<option value="${model}" ${CONFIG.MODEL === model ? "selected" : ""}>${model}</option>`)
-      .join("")
+    const modelOptions = modelOptionsHtml(currentProvider.models, CONFIG.MODEL)
 
     settingsModal.innerHTML = `
             <div class="settings-modal-content">
@@ -1261,12 +1426,16 @@
                     <select class="settings-input" id="api-model-select">
                         ${modelOptions}
                     </select>
+                    <div class="settings-help">
+                        <button type="button" class="settings-btn secondary" id="api-model-refresh-btn">刷新模型列表</button>
+                        <span id="api-model-status"></span>
+                    </div>
                 </div>
                 
                 <div class="settings-form-group">
                     <label class="settings-label">API Key</label>
                     <input type="password" class="settings-input" id="api-key-input" 
-                           placeholder="请输入 API Key" value="${CONFIG.API_KEY}">
+                           placeholder="请输入 API Key" value="${escapeHtml(CONFIG.API_KEY)}">
                     <div class="settings-help">
                         从 <a href="${currentProvider.helpUrl}" target="_blank" style="color: inherit; text-decoration: underline;" id="api-help-link">${currentProvider.name} 平台</a> 获取您的 API Key
                     </div>
@@ -1285,15 +1454,23 @@
       const selectedProvider = e.target.value
       const provider = API_PROVIDERS[selectedProvider]
 
-      // 更新模型选项
+      // 更新模型选项（先兜底清单，再尝试动态拉取）
       const modelSelect = document.getElementById("api-model-select")
-      modelSelect.innerHTML = provider.models.map((model) => `<option value="${model}">${model}</option>`).join("")
+      modelSelect.innerHTML = modelOptionsHtml(provider.models, provider.defaultModel)
+      refreshModelOptions()
 
       // 更新帮助链接
       const helpLink = document.getElementById("api-help-link")
       helpLink.href = provider.helpUrl
       helpLink.textContent = `${provider.name} 平台`
     })
+
+    document.getElementById("api-model-refresh-btn").addEventListener("click", () => {
+      refreshModelOptions()
+    })
+
+    // 首次打开也尝试拉动态列表（OhMyGPT 无需 Key；其余用已存 Key）
+    refreshModelOptions()
 
     // 保存设置
     document.getElementById("settings-save-btn").addEventListener("click", () => {
