@@ -1,3 +1,5 @@
+**[中文](README.md) | [English](README.en.md)**
+
 # 智能网页分析助手 - Tampermonkey 脚本
 
 [![GitHub stars](https://img.shields.io/github/stars/weiruankeji2025/weiruan-web)](https://github.com/weiruankeji2025/weiruan-web)
